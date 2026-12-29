@@ -22,6 +22,12 @@ let smoothCutoff = 1000;
 let vcfDepths = [0, 0];
 let smoothVcfDepths = [0, 0];
 
+// ---- SLOPE (filter order) ----
+// Number of cascaded 12 dB/oct lowpass stages.
+// 1 = 12 dB/oct, 2 = 24 dB/oct, 3 = 36 dB/oct, 4 = 48 dB/oct.
+// Internal only — no UI control (interface untouched).
+let slopeMode = 4;
+
 let delayTime = 0.3;
 let smoothDelayTime = 0.3;
 let delayFeedbackAmt = 0.35;
@@ -166,7 +172,9 @@ let adsrKnobY;
 let adsrTrigX, adsrTrigY, adsrTrigW, adsrTrigH;
 let adsrPanelY, adsrPanelH;
 
-let masterFilter;
+// ---- AUDIO NODES ----
+// SLOPE: masterFilters is an ARRAY of cascaded lowpass stages.
+let masterFilters = [];
 let ampGain;
 let delayNode, delayFeedback, delayWet, delayDry;
 let reverbNode, reverbWet, reverbDry;
@@ -340,10 +348,17 @@ function setup() {
 function buildAudioChain() {
   let ctx = getAudioContext();
 
-  masterFilter = ctx.createBiquadFilter();
-  masterFilter.type = 'lowpass';
-  masterFilter.frequency.value = smoothCutoff;
-  masterFilter.Q.value = 0.7;
+  // ---- SLOPE: build a cascade of up to 4 lowpass stages ----
+  // Each biquad lowpass is 12 dB/oct. stageCount = slopeMode.
+  masterFilters = [];
+  const stageCount = Math.max(1, Math.min(4, slopeMode));
+  for (let i = 0; i < stageCount; i++) {
+    let f = ctx.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = smoothCutoff;
+    f.Q.value = 0.7;
+    masterFilters.push(f);
+  }
 
   ampGain = ctx.createGain();
   ampGain.gain.value = 0;
@@ -369,9 +384,13 @@ function buildAudioChain() {
   reverbDry.gain.value = 1;
   reverbNode.connect(reverbWet);
 
+  // ---- SLOPE: wire oscillators through the cascade ----
   for (let s of synths) {
     s.osc.disconnect();
-    s.osc.connect(masterFilter);
+    s.osc.connect(masterFilters[0]);
+  }
+  for (let i = 0; i < masterFilters.length - 1; i++) {
+    masterFilters[i].connect(masterFilters[i + 1]);
   }
 
   distortionNode = ctx.createWaveShaper();
@@ -379,7 +398,8 @@ function buildAudioChain() {
   distortionNode.curve = distortionCurve;
   distortionNode.oversample = 'none';
 
-  masterFilter.connect(distortionNode);
+  // Last filter stage -> distortion (no fade gain anymore)
+  masterFilters[masterFilters.length - 1].connect(distortionNode);
   distortionNode.connect(ampGain);
 
   ampGain.connect(delayDry);
@@ -877,14 +897,18 @@ function drawDistortionModeButton() {
 }
 
 function applyVcf() {
-  if (!masterFilter) return;
+  // ---- SLOPE: set cutoff on every cascaded stage ----
+  if (!masterFilters || masterFilters.length === 0) return;
   let mod = 0;
   for (let k = 0; k < 2; k++) {
     let w = lfoWaveValue(lfos[k].waveform, lfoPhase[k]);
     mod += w * (smoothVcfDepths[k] / 100) * MAX_VCF_DEPTH_HZ;
   }
   let cutoff = constrain(smoothCutoff + mod, 20, 20000);
-  masterFilter.frequency.setTargetAtTime(cutoff, getAudioContext().currentTime, 0.01);
+  let now = getAudioContext().currentTime;
+  for (let f of masterFilters) {
+    f.frequency.setTargetAtTime(cutoff, now, 0.01);
+  }
 }
 
 function lfoWaveValue(type, phase) {

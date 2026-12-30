@@ -13,7 +13,7 @@ let PLANET_COUNT = 23;
 let CONDITIONAL_SPHERE_RADIUS = 340;
 let PLANET_SPEED = 1.0; // global multiplier
 
-const MIN_SHADE = 150;
+const MIN_SHADE = 100;
 const MAX_SHADE = 255;
 const POWER = 11.5;
 
@@ -338,7 +338,7 @@ function draw() {
 
   sharedChannel.postMessage({ type: 'whiteOutsideCount', value: whiteOutsideCount });
 
-  const lightPosView = [0.0, 0.0, 0.0];
+  const lightPosView = [0, 0, 0];
 
   shader(discShader);
   discShader.setUniform('uShininess', SHININESS);

@@ -5,16 +5,13 @@ const SHIFT_X = 100;
 const sharedChannel = new BroadcastChannel('sphere-synth');
 let whiteOutsideCount = 0;
 
-// [C] Snapshot taken once per draw() so audio code never reads a mid-update value.
 let whiteOutsideSnapshot = 0;
 
-// [C] Sender-side throttle: ignore bursts faster than ~30 Hz.
 const WHITE_OUTSIDE_MIN_INTERVAL_MS = 33;
 let lastWhiteOutsideMsgTime = 0;
 
 sharedChannel.onmessage = (e) => {
   if (e.data && e.data.type === 'whiteOutsideCount') {
-    // [C] Accept the value; snapshot happens in draw().
     whiteOutsideCount = e.data.value;
   }
 };
@@ -30,8 +27,7 @@ let smoothCutoff = 1000;
 let vcfDepths = [0, 0];
 let smoothVcfDepths = [0, 0];
 
-// ---- SLOPE (filter order) ----
-let slopeMode = 4;
+let slopeMode = 1;
 
 let delayTime = 0.3;
 let smoothDelayTime = 0.3;
@@ -66,7 +62,6 @@ const MAX_DISTORTION = 150;
 let distortionNode = null;
 let distortionCurve = null;
 
-// [A] Reusable buffer + dirty-check state for the distortion curve.
 const DISTORTION_CURVE_LEN = 44100;
 let distortionCurveBuffer = new Float32Array(DISTORTION_CURVE_LEN);
 let lastDistortionAmt = -1;
@@ -188,6 +183,10 @@ let masterFilters = [];
 let ampGain;
 let delayNode, delayFeedback, delayWet, delayDry;
 let reverbNode, reverbWet, reverbDry;
+
+// ---- MASTER LIMITER (new) ----
+let limiterNode = null;
+let brickNode = null;
 
 // ---- RECORDING ----
 let recorder;
@@ -416,13 +415,35 @@ function buildAudioChain() {
   delayDry.connect(reverbNode);
   delayWet.connect(reverbNode);
 
+  // ---- Final mix bus + master limiter chain ----
   recordTap = new p5.Gain();
   reverbDry.connect(recordTap);
   reverbWet.connect(recordTap);
-  recordTap.connect();
+
+  // 1. Limiter — catches peaks above -3 dBFS
+  limiterNode = ctx.createDynamicsCompressor();
+  limiterNode.threshold.value = -3;
+  limiterNode.knee.value = 0;
+  limiterNode.ratio.value = 20;
+  limiterNode.attack.value = 0.003;
+  limiterNode.release.value = 0.05;
+
+  // 2. Brick-wall hard clip — clamps to exactly ±1 (0 dBFS)
+  brickNode = ctx.createWaveShaper();
+  let brickCurve = new Float32Array(1024);
+  for (let i = 0; i < brickCurve.length; i++) {
+    let x = (i * 2) / brickCurve.length - 1;
+    brickCurve[i] = Math.max(-1, Math.min(1, x));
+  }
+  brickNode.curve = brickCurve;
+  brickNode.oversample = 'none';
+
+  // Wire: recordTap → limiter → brick → speakers
+  recordTap.connect(limiterNode);
+  limiterNode.connect(brickNode);
+  brickNode.connect(ctx.destination);
 }
 
-// [A] Fills an existing buffer in place instead of allocating a new one each call.
 function makeDistortionCurve(amount, mode, outCurve) {
   const n = outCurve ? outCurve.length : DISTORTION_CURVE_LEN;
   const curve = outCurve || new Float32Array(n);
@@ -495,7 +516,6 @@ function makeImpulseResponse(ctx, seconds, decay) {
 function draw() {
   background(25);
 
-  // [C] Snapshot the shared value once per frame.
   whiteOutsideSnapshot = whiteOutsideCount;
 
   push();

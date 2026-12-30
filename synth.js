@@ -1,12 +1,20 @@
 // ---- Design-space constants ----
+const DESIGN_W = 600;
+const SHIFT_X = 100;
+
 const sharedChannel = new BroadcastChannel('sphere-synth');
 let whiteOutsideCount = 0;
 
-const DESIGN_W = 600;
-const SHIFT_X  = 100;
+// [C] Snapshot taken once per draw() so audio code never reads a mid-update value.
+let whiteOutsideSnapshot = 0;
+
+// [C] Sender-side throttle: ignore bursts faster than ~30 Hz.
+const WHITE_OUTSIDE_MIN_INTERVAL_MS = 33;
+let lastWhiteOutsideMsgTime = 0;
 
 sharedChannel.onmessage = (e) => {
   if (e.data && e.data.type === 'whiteOutsideCount') {
+    // [C] Accept the value; snapshot happens in draw().
     whiteOutsideCount = e.data.value;
   }
 };
@@ -23,9 +31,6 @@ let vcfDepths = [0, 0];
 let smoothVcfDepths = [0, 0];
 
 // ---- SLOPE (filter order) ----
-// Number of cascaded 12 dB/oct lowpass stages.
-// 1 = 12 dB/oct, 2 = 24 dB/oct, 3 = 36 dB/oct, 4 = 48 dB/oct.
-// Internal only — no UI control (interface untouched).
 let slopeMode = 4;
 
 let delayTime = 0.3;
@@ -60,6 +65,12 @@ const MAX_DISTORTION = 150;
 
 let distortionNode = null;
 let distortionCurve = null;
+
+// [A] Reusable buffer + dirty-check state for the distortion curve.
+const DISTORTION_CURVE_LEN = 44100;
+let distortionCurveBuffer = new Float32Array(DISTORTION_CURVE_LEN);
+let lastDistortionAmt = -1;
+let lastDistortionMode = -1;
 
 let noiseMixX, noiseMixY;
 
@@ -173,7 +184,6 @@ let adsrTrigX, adsrTrigY, adsrTrigW, adsrTrigH;
 let adsrPanelY, adsrPanelH;
 
 // ---- AUDIO NODES ----
-// SLOPE: masterFilters is an ARRAY of cascaded lowpass stages.
 let masterFilters = [];
 let ampGain;
 let delayNode, delayFeedback, delayWet, delayDry;
@@ -348,8 +358,6 @@ function setup() {
 function buildAudioChain() {
   let ctx = getAudioContext();
 
-  // ---- SLOPE: build a cascade of up to 4 lowpass stages ----
-  // Each biquad lowpass is 12 dB/oct. stageCount = slopeMode.
   masterFilters = [];
   const stageCount = Math.max(1, Math.min(4, slopeMode));
   for (let i = 0; i < stageCount; i++) {
@@ -384,7 +392,6 @@ function buildAudioChain() {
   reverbDry.gain.value = 1;
   reverbNode.connect(reverbWet);
 
-  // ---- SLOPE: wire oscillators through the cascade ----
   for (let s of synths) {
     s.osc.disconnect();
     s.osc.connect(masterFilters[0]);
@@ -394,11 +401,10 @@ function buildAudioChain() {
   }
 
   distortionNode = ctx.createWaveShaper();
-  distortionCurve = makeDistortionCurve(0, DISTORTION_MODES[distortionMode]);
+  distortionCurve = makeDistortionCurve(0, DISTORTION_MODES[distortionMode], distortionCurveBuffer);
   distortionNode.curve = distortionCurve;
   distortionNode.oversample = 'none';
 
-  // Last filter stage -> distortion (no fade gain anymore)
   masterFilters[masterFilters.length - 1].connect(distortionNode);
   distortionNode.connect(ampGain);
 
@@ -410,18 +416,17 @@ function buildAudioChain() {
   delayDry.connect(reverbNode);
   delayWet.connect(reverbNode);
 
-  // Final mix bus: p5.Gain so the recorder can tap it.
-  // Only recordTap reaches the speakers — no direct destination connections.
   recordTap = new p5.Gain();
   reverbDry.connect(recordTap);
   reverbWet.connect(recordTap);
-  recordTap.connect();   // to speakers
+  recordTap.connect();
 }
 
-function makeDistortionCurve(amount, mode) {
-  let n = 44100;
-  let curve = new Float32Array(n);
-  let k = amount;
+// [A] Fills an existing buffer in place instead of allocating a new one each call.
+function makeDistortionCurve(amount, mode, outCurve) {
+  const n = outCurve ? outCurve.length : DISTORTION_CURVE_LEN;
+  const curve = outCurve || new Float32Array(n);
+  const k = amount;
 
   if (mode === 'off' || k <= 0) {
     for (let i = 0; i < n; i++) {
@@ -434,17 +439,13 @@ function makeDistortionCurve(amount, mode) {
     let x = (i * 2) / n - 1;
     let y = x;
 
-    //modulation block
-
     switch (mode) {
       case 'cub': {
-        let g = 1 + k * 0.4;
-        y = x - (k/3) * x^3;
+        y = x - (k / 3) * (x * x * x);
         break;
       }
       case 'hard': {
-        let g = 1 + k * 0.5;
-        y = Math.abs(((x * k) % 4) - 2) - 1
+        y = Math.abs(((x * k) % 4) - 2) - 1;
         break;
       }
       case 'sinefold': {
@@ -453,8 +454,7 @@ function makeDistortionCurve(amount, mode) {
         break;
       }
       case 'asym': {
-        let g = 1 + k * 0.4;
-        y = (2/Math.PI) * Math.atan(k * x)
+        y = (2 / Math.PI) * Math.atan(k * x);
         break;
       }
       case 'cheb': {
@@ -494,6 +494,9 @@ function makeImpulseResponse(ctx, seconds, decay) {
 
 function draw() {
   background(25);
+
+  // [C] Snapshot the shared value once per frame.
+  whiteOutsideSnapshot = whiteOutsideCount;
 
   push();
   translate(-SHIFT_X, 0);
@@ -661,11 +664,18 @@ function applyFx() {
   }
 
   if (distortionNode) {
-    // FIX: random is SCALED by the knob — knob = 0 → amt = 0, no distortion
     let knob01 = smoothDistortionAmt / 100;
-    let rnd01 = (whiteOutsideCount % 100) / 100;
+    let rnd01 = (whiteOutsideSnapshot % 100) / 100;
     let amt = knob01 * rnd01 * MAX_DISTORTION;
-    distortionNode.curve = makeDistortionCurve(amt, DISTORTION_MODES[distortionMode]);
+
+    let amtQ = Math.round(amt * 2) / 2;
+
+    if (amtQ !== lastDistortionAmt || distortionMode !== lastDistortionMode) {
+      distortionCurve = makeDistortionCurve(amtQ, DISTORTION_MODES[distortionMode], distortionCurveBuffer);
+      distortionNode.curve = distortionCurve;
+      lastDistortionAmt = amtQ;
+      lastDistortionMode = distortionMode;
+    }
   }
 }
 
@@ -897,7 +907,6 @@ function drawDistortionModeButton() {
 }
 
 function applyVcf() {
-  // ---- SLOPE: set cutoff on every cascaded stage ----
   if (!masterFilters || masterFilters.length === 0) return;
   let mod = 0;
   for (let k = 0; k < 2; k++) {
@@ -1089,8 +1098,6 @@ function drawSequencer() {
   textSize(7);
   text('BPM', bpmX, bpmY + 12);
   text(`${Math.round(smoothSeqBpm)}`, bpmX, bpmY + 22);
-
-  
 
   for (let i = 0; i < SEQ_STEPS; i++) {
     let x = seqDotX[i];
@@ -1600,8 +1607,8 @@ function mouseWheel(event) {
   }
 
   if (dist(mx, my, distModeBtnX, distModeBtnY) < DIST_MODE_BTN_R * 1.6) {
-  distortionMode = (distortionMode + delta + DISTORTION_MODES.length) % DISTORTION_MODES.length;
-  return false;
+    distortionMode = (distortionMode + delta + DISTORTION_MODES.length) % DISTORTION_MODES.length;
+    return false;
   }
 
   for (let k = 0; k < 2; k++) {

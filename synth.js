@@ -27,7 +27,7 @@ let smoothCutoff = 1000;
 let vcfDepths = [0, 0];
 let smoothVcfDepths = [0, 0];
 
-let slopeMode = 1;
+let slopeMode = 1; // 1 equals 12dB slope, 2 - 24 dB , etc
 
 let delayTime = 0.3;
 let smoothDelayTime = 0.3;
@@ -111,7 +111,7 @@ let bpmX, bpmY;
 let playX, playY, playW, playH;
 
 const MIN_F = 50, MAX_F = 3000;
-const FREQ_STEP = 1;
+const FREQ_STEP = 0.5;
 
 const KNOB_R = 22;
 const FINE_R = 11;
@@ -1632,13 +1632,11 @@ function mouseWheel(event) {
   }
 
   for (let k = 0; k < 2; k++) {
-    if (dist(mx, my, lfoFreqX[k], lfoFreqY) < LFO_R * 1.6) {
-      let norm = logNorm(lfos[k].freq, LFO_MIN, LFO_MAX);
-      norm = constrain(norm - delta * 0.02, 0, 1);
-      lfos[k].freq = constrain(logDenorm(norm, LFO_MIN, LFO_MAX), LFO_MIN, LFO_MAX);
-      return false;
-    }
+  if (dist(mx, my, lfoFreqX[k], lfoFreqY) < LFO_R * 1.6) {
+    lfos[k].freq = constrain(lfos[k].freq - delta * 0.1, LFO_MIN, LFO_MAX);
+    return false;
   }
+}
 
   for (let i = 0; i < 2; i++) {
     if (dist(mx, my, fineX[i], fineY) < FINE_R * 1.6) {
@@ -1658,7 +1656,7 @@ function mouseWheel(event) {
 
   for (let i = 0; i < 2; i++) {
     if (dist(mx, my, synthX[i], knobY) < KNOB_R * 1.4) {
-      let raw = synths[i].baseFreq - delta * 5;
+      let raw = synths[i].baseFreq - delta * 0.5;
       synths[i].baseFreq = constrain(Math.round(raw / FREQ_STEP) * FREQ_STEP, MIN_F, MAX_F);
       return false;
     }
